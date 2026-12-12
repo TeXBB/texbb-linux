@@ -15,7 +15,7 @@ using AvaloniaEdit.Highlighting;
 using TeXBB.Core.Documents;
 using TeXBB.Desktop;
 
-internal static class Program
+internal static partial class Program
 {
     private const BindingFlags Private = BindingFlags.Instance | BindingFlags.NonPublic;
     private static int checks;
@@ -38,6 +38,9 @@ internal static class Program
                 .UseHeadless(new AvaloniaHeadlessPlatformOptions { UseHeadlessDrawing = false }).SetupWithoutStarting();
             SynchronizationContext.SetSynchronizationContext(new AvaloniaSynchronizationContext());
             Run(root);
+            CheckPlacement();
+            CheckNavigation(root);
+            CheckPdfNavigation(root);
             string report = $"PASS: {checks} headless UI checks. Screenshots: {root}\n" +
                 "Skia headless on " + System.Runtime.InteropServices.RuntimeInformation.OSDescription +
                 "; not native Linux, WebView, system clipboard, or IME composition coverage.\n";

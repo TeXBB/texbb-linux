@@ -40,6 +40,13 @@ public static class PreviewTests
         Check(html.Contains("data-theme=\"dark\"", StringComparison.Ordinal) && html.Contains("data-source-line=", StringComparison.Ordinal), "theme and source locations are present");
         Check(html.Contains("https://example.com/a?q=1&amp;x=2", StringComparison.Ordinal), "ordinary external links remain links");
 
+        var anchored = MarkdownRenderer.Render("<!-- # Hidden -->\n\n# Shown", source, false, runtime,
+            position: new MarkdownReadingPosition(3, -12));
+        Check(!anchored.Contains("Hidden", StringComparison.Ordinal) && anchored.Contains("data-source-line=\"3\"", StringComparison.Ordinal),
+            "comment masking preserves source lines for headings");
+        Check(anchored.Contains("const line = 3, offset = -12", StringComparison.Ordinal) &&
+            !html.Contains("invokeCSharpAction", StringComparison.Ordinal), "scroll tracking belongs only to desktop previews");
+
         var unsafeHtml = MarkdownRenderer.Render("<script>alert(1)</script>\n\n<img src=x onerror=alert(2)>\n\n[bad](javascript:alert%281%29)\n\n<javascript:alert%282%29>", source, false);
         Check(!unsafeHtml.Contains("<script>", StringComparison.Ordinal) && !unsafeHtml.Contains("<img src=x", StringComparison.Ordinal), "raw HTML cannot create executable elements");
         Check(!unsafeHtml.Contains("href=\"javascript:", StringComparison.OrdinalIgnoreCase), "active URL schemes are removed for normal and angle links");

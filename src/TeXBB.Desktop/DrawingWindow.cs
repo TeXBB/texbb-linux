@@ -40,6 +40,7 @@ public sealed class DrawingWindow : Window
         Title = "TeXBB — Blackboard";
         Width = 1120; Height = 760; MinWidth = 760; MinHeight = 480;
         WindowStartupLocation = WindowStartupLocation.CenterOwner;
+        WindowPlacement.Configure(this);
         // This window explicitly awaits its unsaved-board dialog before approving close.
         ClosingBehavior = WindowClosingBehavior.OwnerWindowOnly;
         RequestedThemeVariant = dark ? ThemeVariant.Dark : ThemeVariant.Light;
@@ -449,6 +450,7 @@ public sealed class DrawingWindow : Window
             Margin = new Thickness(20), Spacing = 24,
             Children = { new TextBlock { Text = "Save changes to this drawing before continuing?", TextWrapping = TextWrapping.Wrap }, buttons }
         };
+        WindowPlacement.Configure(dialog);
         var answer = await dialog.ShowDialog<string?>(this);
         return answer == "Discard" || (answer == "Save" && SaveDrawing(false));
     }

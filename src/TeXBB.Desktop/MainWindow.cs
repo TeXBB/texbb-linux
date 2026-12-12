@@ -33,6 +33,7 @@ public sealed partial class MainWindow : Window
         FontFamily = new FontFamily("Cascadia Code, DejaVu Sans Mono, monospace"), Padding = new Thickness(10) };
     private readonly TextBlock status = new() { Margin = new Thickness(16, 6), TextTrimming = TextTrimming.CharacterEllipsis };
     private readonly TextBlock documentTitle = new() { Margin = new Thickness(14, 10), FontWeight = FontWeight.SemiBold };
+    private readonly Grid previewHost = new();
     private readonly ContentControl preview = new();
     private readonly TextBox log = new() { IsReadOnly = true, AcceptsReturn = true, TextWrapping = TextWrapping.Wrap,
         FontFamily = FontFamily.Default, MinHeight = 100, MaxHeight = 220 };
@@ -63,6 +64,7 @@ public sealed partial class MainWindow : Window
         Title = "TeXBB — Linux preview";
         Width = 1280; Height = 820; MinWidth = 860; MinHeight = 560;
         WindowStartupLocation = WindowStartupLocation.CenterScreen;
+        WindowPlacement.Configure(this);
         // The owner coordinates the asynchronous drawing and document save decisions.
         ClosingBehavior = WindowClosingBehavior.OwnerWindowOnly;
         InitializeShell();
@@ -73,6 +75,8 @@ public sealed partial class MainWindow : Window
         {
             if (loading || current == null) return;
             current.Text = editor.Text;
+            DetachMarkdownPreview();
+            if (IsExternalPdfActive) { UpdateTitle(); return; }
             InvalidatePreview();
             UpdateTitle(); previewTimer.Stop(); previewTimer.Start();
         };
@@ -94,10 +98,21 @@ public sealed partial class MainWindow : Window
                     case Key.S: args.Handled = true; if (shift) await SaveAsAsync(); else SaveCurrent(); break;
                     case Key.O: args.Handled = true; await OpenFileAsync(); break;
                     case Key.N: args.Handled = true; await NewDocumentAsync(); break;
-                    case Key.W: args.Handled = true; if (current != null) await CloseDocumentAsync(current.File.Path); break;
+                    case Key.W:
+                        args.Handled = true;
+                        if (selectedPdfTab is { } pdf && previewBorder.IsKeyboardFocusWithin) await ClosePdfTabAsync(pdf);
+                        else if (current != null) await CloseDocumentAsync(current.File.Path);
+                        break;
                     case Key.Tab: args.Handled = true; CycleDocument(shift ? -1 : 1); break;
                     case Key.Enter: args.Handled = true; await BuildOrRefreshAsync(); break;
-                    case Key.F: args.Handled = true; ShowFind(); break;
+                    case Key.F:
+                        args.Handled = true;
+                        if (shift) await ShowWorkspaceSearchAsync(); else ShowFind();
+                        break;
+                    case Key.OemQuestion or Key.Divide when !shift && editor.IsKeyboardFocusWithin:
+                        args.Handled = true;
+                        ToggleLineComments();
+                        break;
                 }
             }
             catch (Exception error) { ShowError(error); }
@@ -105,7 +120,7 @@ public sealed partial class MainWindow : Window
         Closing += OnClosing;
         Closed += (_, _) =>
         {
-            closed = true; InvalidatePreview();
+            closed = true; DetachMarkdownPreview(); InvalidatePreview();
             previewTimer.Stop(); recoveryTimer.Stop(); buildCancellation?.Cancel(); renderCancellation?.Cancel();
             preview.Content = null; pdfBitmap?.Dispose();
         };
@@ -113,6 +128,7 @@ public sealed partial class MainWindow : Window
         {
             try
             {
+                if (Width is > 0 and < 820 && sidebarExpanded) ToggleSidebar();
                 RefreshDocumentList();
                 await OpenDocumentAsync(documents.Count == 0 ? workspace.CreateDocument(DocumentKind.Markdown).File.Path : documents[0].Path);
                 recoveryTimer.Start();
@@ -183,6 +199,8 @@ public sealed partial class MainWindow : Window
         SaveDrafts();
         RememberEditorState();
         if (buffers.TryGetValue(buffer.File.Path, out var cached)) buffer = cached;
+        SelectSourcePreview();
+        DetachMarkdownPreview();
         InvalidatePreview();
         current = buffer; buffers[buffer.File.Path] = buffer;
         selectedKind = buffer.File.Kind;
@@ -201,12 +219,18 @@ public sealed partial class MainWindow : Window
             editor.Select(Math.Clamp(state.SelectionStart, 0, editor.Document.TextLength),
                 Math.Clamp(state.SelectionLength, 0, editor.Document.TextLength - Math.Clamp(state.SelectionStart, 0, editor.Document.TextLength)));
             editor.CaretOffset = Math.Clamp(state.CaretOffset, 0, editor.Document.TextLength);
-            editor.ScrollToHorizontalOffset(state.HorizontalOffset);
-            editor.ScrollToVerticalOffset(state.VerticalOffset);
+            // AvaloniaEdit 12.0.0's ScrollToVerticalOffset only calls ApplyTemplate.
+            // Restore the underlying text view after it has measured the new document.
+            if (state.ScrollOffset != default)
+            {
+                editor.UpdateLayout();
+                ((IScrollable)editor.TextArea.TextView).Offset = state.ScrollOffset;
+            }
         }
         finally { loading = false; }
         RefreshDocumentList(); UpdateTitle();
-        preview.Content = Message("Preview", "Loading " + buffer.File.Name + "…");
+        ShowPreview(Message("Preview", "Loading " + buffer.File.Name + "…"));
+        ReleasePdfView();
         previewTimer.Stop(); previewTimer.Start(); editor.Focus();
     }
 
@@ -246,7 +270,7 @@ public sealed partial class MainWindow : Window
             });
             string? path = files.FirstOrDefault()?.TryGetLocalPath();
             if (path == null) return;
-            if (Path.GetExtension(path).Equals(".pdf", StringComparison.OrdinalIgnoreCase)) await OpenPdfAsync(path);
+            if (Path.GetExtension(path).Equals(".pdf", StringComparison.OrdinalIgnoreCase)) await OpenExternalPdfAsync(path);
             else await OpenDocumentAsync(path);
         }
         catch (Exception exception) { ShowError(exception); }
@@ -267,9 +291,11 @@ public sealed partial class MainWindow : Window
             var first = nextFiles.Count == 0 ? nextWorkspace.CreateDocument(DocumentKind.Markdown) : nextWorkspace.OpenDocument(nextFiles[0].Path);
             buildCancellation?.Cancel(); renderCancellation?.Cancel();
             InvalidatePreview();
+            ResetPdfTabs();
+            DetachMarkdownPreview();
             workspace = nextWorkspace; settings = nextSettings;
             current = null; buffers.Clear(); editorStates.Clear(); lastBuilds.Clear(); lastSelectedByKind.Clear();
-            selectedKind = first.File.Kind; mathJaxPath = null; pdfPath = null; filter.Text = "";
+            selectedKind = first.File.Kind; mathJaxPath = null; pdfPath = null; filter.Text = ""; workspaceSearchText = "";
             ApplyTheme(); RefreshDocumentList();
             await OfferRecoveryAsync(first); OpenBuffer(first);
         }
@@ -295,7 +321,7 @@ public sealed partial class MainWindow : Window
 
     private async Task UpdatePreviewAsync()
     {
-        if (current == null) return;
+        if (current == null || IsExternalPdfActive) return;
         int generation = ++previewGeneration;
         DocumentBuffer target = current;
         string sourceText = target.Text, workspaceRoot = workspace.Root;
@@ -310,11 +336,16 @@ public sealed partial class MainWindow : Window
                 string runtime = mathJaxPath ?? await Task.Run(() => DesktopServices.EnsureMathJax(cache));
                 if (!IsCurrent()) return;
                 mathJaxPath = runtime;
-                string html = MarkdownRenderer.Render(sourceText, target.File.Path, dark, runtime, macros);
-                if (App.Headless) { preview.Content = Message("Markdown preview", "MathJax and local images render in the desktop WebView."); return; }
+                var position = editorStates[target.File.Path].ReadingPosition;
+                string html = MarkdownRenderer.Render(sourceText, target.File.Path, dark, runtime, macros, position);
+                if (App.Headless) { ShowPreview(Message("Markdown preview", "MathJax and local images render in the desktop WebView.")); return; }
                 if (browser == null)
                 {
-                    browser = new NativeWebView();
+                    // Keep one WebKit view attached for the window's lifetime. Replacing it
+                    // on each PDF/source switch destroys the GTK adapter before shutdown.
+                    browser = new NativeWebView { IsVisible = false };
+                    previewHost.Children.Add(browser);
+                    browser.WebMessageReceived += (_, args) => RecordMarkdownPosition(args.Body);
                     browser.NavigationStarted += (_, args) =>
                     {
                         if (args.Request is not Uri request || request.AbsoluteUri == "about:blank") return;
@@ -325,12 +356,15 @@ public sealed partial class MainWindow : Window
                             _ = OpenDocumentAsync(request.LocalPath);
                     };
                 }
-                preview.Content = browser;
                 string path = Path.Combine(cache, "preview-" + Guid.NewGuid().ToString("N") + ".html");
                 await File.WriteAllTextAsync(path, html, Encoding.UTF8);
                 if (!IsCurrent()) { File.Delete(path); return; }
                 Uri? previousPreview = previewUri;
                 previewUri = new Uri(path);
+                displayedMarkdown = target;
+                preview.Content = null;
+                preview.IsVisible = false;
+                browser.IsVisible = true;
                 browser.Source = previewUri;
                 if (previousPreview?.IsFile == true)
                 {
@@ -338,26 +372,26 @@ public sealed partial class MainWindow : Window
                 }
             }
             else if (target.File.Kind == DocumentKind.BibTeX)
-                preview.Content = Message("Reference library", "Edit and save your BibTeX library here. Entries remain compatible with the Windows version.");
+                ShowPreview(Message("Reference library", "Edit and save your BibTeX library here. Entries remain compatible with the Windows version."));
             else
             {
                 if (lastBuilds.TryGetValue(target.File.Path, out var built))
                 {
                     if (built.SourceText == sourceText && File.Exists(built.PdfPath)) await OpenPdfAsync(built.PdfPath, generation);
-                    else preview.Content = Message("Build needed", "The source has changed since its last PDF build. Press Ctrl+Enter to update the preview.");
+                    else ShowPreview(Message("Build needed", "The source has changed since its last PDF build. Press Ctrl+Enter to update the preview."));
                 }
                 else
                 {
                     string existing = Path.ChangeExtension(target.File.Path, ".pdf");
                     if (!target.IsDirty && File.Exists(existing)) await OpenPdfAsync(existing, generation);
-                    else preview.Content = Message("PDF preview", "Build this document to preview it. Ctrl+Enter builds; Ctrl+S saves.");
+                    else ShowPreview(Message("PDF preview", "Build this document to preview it. Ctrl+Enter builds; Ctrl+S saves."));
                 }
             }
         }
         catch (Exception exception)
         {
             if (!IsCurrent()) return;
-            preview.Content = Message("Preview unavailable", exception.Message);
+            ShowPreview(Message("Preview unavailable", exception.Message));
             ShowError(exception);
         }
     }
@@ -379,7 +413,10 @@ public sealed partial class MainWindow : Window
             log.Text = lastLog;
             if (buffers.TryGetValue(target.File.Path, out var openTarget) && ReferenceEquals(openTarget, target))
                 lastBuilds[target.File.Path] = (result.PdfPath, expectedText);
-            if (current == target && target.Text == expectedText) await OpenPdfAsync(result.PdfPath);
+            if (current == target && target.Text == expectedText)
+            {
+                if (!IsExternalPdfActive) await OpenPdfAsync(result.PdfPath);
+            }
             else log.Text += "\nThe source changed during the build. Build again to update the preview.";
         }
         catch (OperationCanceledException) { log.Text = "Build canceled."; }
@@ -392,79 +429,6 @@ public sealed partial class MainWindow : Window
         {
             buildCancellation = null; cancellation.Dispose(); cancelButton.IsVisible = false; UpdateTitle();
         }
-    }
-
-    private async Task OpenPdfAsync(string path, int generation = -1)
-    {
-        if (closed) return;
-        if (generation < 0)
-        {
-            // An explicit build result takes precedence over an earlier edit's debounce.
-            previewTimer.Stop();
-            InvalidatePreview(); generation = previewGeneration;
-        }
-        if (generation != previewGeneration) return;
-        pdfInfoCancellation?.Cancel();
-        var cancellation = new CancellationTokenSource(); pdfInfoCancellation = cancellation;
-        try
-        {
-            int pages = await PdfService.GetPageCountAsync(path, cancellation.Token);
-            if (closed || generation != previewGeneration || cancellation.IsCancellationRequested) return;
-            pdfPath = path; pdfPage = 1; pdfPages = pages;
-            await RenderPdfAsync();
-        }
-        catch (OperationCanceledException) { }
-        catch (Exception error) { if (!closed && generation == previewGeneration) ShowError(error); }
-        finally { if (pdfInfoCancellation == cancellation) pdfInfoCancellation = null; cancellation.Dispose(); }
-    }
-
-    private async Task RenderPdfAsync()
-    {
-        if (pdfPath == null) return;
-        int generation = ++renderGeneration;
-        int previewEpoch = previewGeneration;
-        string source = pdfPath;
-        renderCancellation?.Cancel();
-        var cancellation = new CancellationTokenSource(); renderCancellation = cancellation;
-        try
-        {
-            string png = await PdfService.RenderPageAsync(source, pdfPage,
-                Path.Combine(workspace.Root, "history", "linux-cache", "pdf"), 1.5, cancellation.Token);
-            if (closed || generation != renderGeneration || previewEpoch != previewGeneration || cancellation.IsCancellationRequested) { File.Delete(png); return; }
-            var image = new Bitmap(png); pdfBitmap?.Dispose(); pdfBitmap = image;
-            File.Delete(png);
-            var panel = new DockPanel();
-            var controls = CreatePdfNavigation(source, previewEpoch, pdfPage, pdfPages);
-            pdfNavigation = controls;
-            DockPanel.SetDock(controls, Dock.Top); panel.Children.Add(controls);
-            panel.Children.Add(new ScrollViewer { Content = new Image { Source = image, Stretch = Stretch.Uniform,
-                VerticalAlignment = VerticalAlignment.Top }, HorizontalScrollBarVisibility = Avalonia.Controls.Primitives.ScrollBarVisibility.Auto });
-            preview.Content = panel;
-        }
-        catch (OperationCanceledException) { }
-        catch (Exception exception) { if (!closed && generation == renderGeneration && previewEpoch == previewGeneration) { preview.Content = Message("PDF preview unavailable", exception.Message); ShowError(exception); } }
-        finally { if (renderCancellation == cancellation) renderCancellation = null; cancellation.Dispose(); }
-    }
-
-    private StackPanel CreatePdfNavigation(string source, int previewEpoch, int page, int pages)
-    {
-        bool IsCurrent() => !closed && previewEpoch == previewGeneration && pdfPath == source;
-        async Task GoToPageAsync(int requestedPage)
-        {
-            if (!IsCurrent()) return;
-            pdfPage = Math.Clamp(requestedPage, 1, pdfPages);
-            await RenderPdfAsync();
-        }
-        var controls = new StackPanel { Orientation = Orientation.Horizontal, Spacing = 8, Margin = new Thickness(10) };
-        var previous = Button("‹", () => GoToPageAsync(page - 1));
-        previous.IsEnabled = page > 1;
-        controls.Children.Add(previous);
-        controls.Children.Add(new TextBlock { Text = $"{page} / {pages}", VerticalAlignment = VerticalAlignment.Center });
-        var next = Button("›", () => GoToPageAsync(page + 1));
-        next.IsEnabled = page < pages;
-        controls.Children.Add(next);
-        controls.Children.Add(Button("Open PDF", () => { if (IsCurrent()) DesktopServices.OpenUri(new Uri(source)); }));
-        return controls;
     }
 
     private async Task ShowHistoryAsync()
@@ -482,8 +446,15 @@ public sealed partial class MainWindow : Window
     {
         var window = new SettingsWindow(settings, workspace.Root);
         await window.ShowDialog(this);
-        InvalidatePreview();
+        if (!IsExternalPdfActive) InvalidatePreview();
         ApplyTheme(); await UpdatePreviewAsync();
+    }
+
+    private void ShowPreview(Control content)
+    {
+        if (browser != null) browser.IsVisible = false;
+        preview.Content = content;
+        preview.IsVisible = true;
     }
 
     private Control Message(string heading, string text) => new StackPanel
@@ -530,6 +501,7 @@ public sealed partial class MainWindow : Window
     {
         var window = new Window { Title = title, Width = 480, SizeToContent = SizeToContent.Height,
             CanResize = false, WindowStartupLocation = WindowStartupLocation.CenterOwner };
+        WindowPlacement.Configure(window);
         var panel = new StackPanel { Margin = new Thickness(24), Spacing = 20 };
         panel.Children.Add(new TextBlock { Text = message, TextWrapping = TextWrapping.Wrap });
         var buttons = new StackPanel { Orientation = Orientation.Horizontal, HorizontalAlignment = HorizontalAlignment.Right, Spacing = 8 };

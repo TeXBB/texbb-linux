@@ -12,6 +12,7 @@ using Avalonia.Styling;
 using AvaloniaEdit.Document;
 using AvaloniaEdit.Search;
 using TeXBB.Core.Documents;
+using TeXBB.Core.Preview;
 
 namespace TeXBB.Desktop;
 
@@ -43,7 +44,24 @@ public sealed partial class MainWindow
     {
         public TextDocument Document { get; } = document;
         public int CaretOffset, SelectionStart, SelectionLength;
-        public double HorizontalOffset, VerticalOffset;
+        public Vector ScrollOffset;
+        private ITextAnchor? readingAnchor;
+        private int readingOffset;
+
+        public MarkdownReadingPosition ReadingPosition
+        {
+            get => readingAnchor is { IsDeleted: false } ? new(readingAnchor.Line, readingOffset) : default;
+            set
+            {
+                // Follow the same source block if edits above it add or delete lines.
+                readingOffset = value.Offset;
+                if (value.Line == 0) { readingAnchor = null; return; }
+                if (readingAnchor is { IsDeleted: false } && readingAnchor.Line == value.Line) return;
+                readingAnchor = Document.CreateAnchor(Document.GetLineByNumber(value.Line).Offset);
+                readingAnchor.MovementType = AnchorMovementType.AfterInsertion;
+                readingAnchor.SurviveDeletion = true;
+            }
+        }
     }
 
     private static string KindName(DocumentKind kind) => kind switch
@@ -90,7 +108,16 @@ public sealed partial class MainWindow
         cancelButton = Button("Cancel", () => buildCancellation?.Cancel()); cancelButton.IsVisible = false; toolbar.Children.Add(cancelButton);
         toolbar.Children.Add(new Border { Width = 1, Margin = new Thickness(3, 4), Background = ColorFor("#2F4C3F", "#C2D8CD") });
         var add = Button("+", NewDocumentAsync); add.Width = 32; ToolTip.SetTip(add, "New document (Ctrl+N)"); toolbar.Children.Add(add);
+        toolbar.Children.Add(Button("Contents", ShowContentsAsync));
         toolbar.Children.Add(Button("History", ShowHistoryAsync));
+        void FitToolbar()
+        {
+            bool compact = Bounds.Width is > 0 and < 720;
+            toolbar.Spacing = compact ? 4 : 6;
+            foreach (var button in toolbar.Children.OfType<Button>())
+                button.Padding = new Thickness(compact ? 5 : 10, 4);
+        }
+        SizeChanged += (_, args) => { if (args.WidthChanged) FitToolbar(); };
         ShellSurface(new ScrollViewer { Content = toolbar, HorizontalScrollBarVisibility = ScrollBarVisibility.Auto, VerticalScrollBarVisibility = ScrollBarVisibility.Disabled }, 2);
 
         var side = new Grid { RowDefinitions = new RowDefinitions("38,Auto,*,Auto,Auto") };
@@ -129,8 +156,9 @@ public sealed partial class MainWindow
         Grid.SetColumn(splitter, 2); bodyGrid.Children.Add(splitter);
         var viewing = new Grid { RowDefinitions = new RowDefinitions("40,*") };
         documentTitle.Margin = new Thickness(12, 0); documentTitle.VerticalAlignment = VerticalAlignment.Center; documentTitle.FontSize = 12;
-        documentTitle.TextTrimming = TextTrimming.CharacterEllipsis; viewing.Children.Add(documentTitle);
-        Grid.SetRow(preview, 1); viewing.Children.Add(preview);
+        documentTitle.TextTrimming = TextTrimming.CharacterEllipsis; viewing.Children.Add(CreatePreviewTabHeader(documentTitle));
+        previewHost.Children.Add(preview);
+        Grid.SetRow(previewHost, 1); viewing.Children.Add(previewHost);
         preview.HorizontalContentAlignment = HorizontalAlignment.Stretch; preview.VerticalContentAlignment = VerticalAlignment.Stretch;
         previewBorder.Child = viewing; previewBorder.BorderThickness = new Thickness(1); previewBorder.CornerRadius = new CornerRadius(4);
         Grid.SetColumn(previewBorder, 3); bodyGrid.Children.Add(previewBorder);
@@ -195,8 +223,12 @@ public sealed partial class MainWindow
         edit.Items.Add(MenuAction("Copy", () => editor.Copy(), "Ctrl+C"));
         edit.Items.Add(MenuAction("Paste", () => editor.Paste(), "Ctrl+V"));
         edit.Items.Add(MenuAction("Select All", () => editor.SelectAll(), "Ctrl+A"));
-        edit.Items.Add(new Separator()); edit.Items.Add(MenuAction("Find…", ShowFind, "Ctrl+F")); menu.Items.Add(edit);
+        edit.Items.Add(new Separator()); edit.Items.Add(MenuAction("Find…", ShowFind, "Ctrl+F"));
+        edit.Items.Add(MenuAction("Search All Documents…", ShowWorkspaceSearchAsync, "Ctrl+Shift+F"));
+        edit.Items.Add(MenuAction("Toggle line comments", ToggleLineComments, "Ctrl+OemQuestion"));
+        menu.Items.Add(edit);
         var view = new MenuItem { Header = "_View" };
+        view.Items.Add(MenuAction("Contents", ShowContentsAsync));
         view.Items.Add(MenuAction("Show / hide documents", ToggleSidebar));
         view.Items.Add(MenuAction("Show / hide build log", () => SetLogVisible(!logPanel.IsVisible)));
         view.Items.Add(MenuAction("Word wrap", () => editor.WordWrap = !editor.WordWrap));
@@ -207,7 +239,7 @@ public sealed partial class MainWindow
         view.Items.Add(MenuAction("Decrease editor font", () => ChangeFontSize(-1))); menu.Items.Add(view);
         menu.Items.Add(MenuAction("_Settings", ShowSettingsAsync));
         var help = new MenuItem { Header = "_Help" };
-        help.Items.Add(MenuAction("Keyboard shortcuts", async () => await ChooseAsync("Keyboard shortcuts", "Ctrl+N  New document\nCtrl+O  Open file\nCtrl+S  Save\nCtrl+Shift+S  Save As\nCtrl+W  Close tab\nCtrl+Tab / Ctrl+Shift+Tab  Switch tabs\nCtrl+F  Find\nCtrl+Enter  Preview / Build PDF\nCtrl+Z / Ctrl+Y  Undo / Redo", "OK")));
+        help.Items.Add(MenuAction("Keyboard shortcuts", async () => await ChooseAsync("Keyboard shortcuts", "Ctrl+N  New document\nCtrl+O  Open file\nCtrl+S  Save\nCtrl+Shift+S  Save As\nCtrl+W  Close tab\nCtrl+Tab / Ctrl+Shift+Tab  Switch tabs\nCtrl+F  Find\nCtrl+Shift+F  Search all documents\nCtrl+/  Toggle line comments\nCtrl+Enter  Preview / Build PDF\nCtrl+Z / Ctrl+Y  Undo / Redo", "OK")));
         help.Items.Add(MenuAction("About TeXBB", async () => await ChooseAsync("About TeXBB", "TeXBB for Linux\nFree desktop edition · 0.1.0 alpha\n\nBlackboard, Markdown, LaTeX, Typst and BibTeX editing.", "OK"))); menu.Items.Add(help);
         return menu;
     }
@@ -246,7 +278,7 @@ public sealed partial class MainWindow
         filter.Background = subtle; filter.Foreground = Foreground; filter.BorderBrush = border;
         log.Background = deep; log.Foreground = Foreground; log.BorderBrush = border;
         status.Foreground = caretStatus.Foreground = ColorFor("#A4BEB1", "#546E63");
-        UpdateModeButtons(); RefreshOpenTabs();
+        UpdateModeButtons(); RefreshOpenTabs(); RefreshPdfTabs();
     }
 
     private void UpdateModeButtons()
@@ -297,7 +329,7 @@ public sealed partial class MainWindow
     {
         if (current == null || !editorStates.TryGetValue(current.File.Path, out var state)) return;
         state.CaretOffset = editor.CaretOffset; state.SelectionStart = editor.SelectionStart; state.SelectionLength = editor.SelectionLength;
-        state.HorizontalOffset = editor.HorizontalOffset; state.VerticalOffset = editor.VerticalOffset;
+        state.ScrollOffset = editor.TextArea.TextView.ScrollOffset;
     }
 
     private void ShowDrawing()
@@ -322,6 +354,12 @@ public sealed partial class MainWindow
     private Task NewDocumentOfKindAsync(DocumentKind kind) => OpenDocumentAsync(workspace.CreateDocument(kind).File.Path);
     private async Task BuildOrRefreshAsync()
     {
+        if (current == null || current.File.Kind == DocumentKind.BibTeX || buildCancellation != null) return;
+        if (IsExternalPdfActive)
+        {
+            await ShowSourcePreviewAsync();
+            if (current?.File.Kind == DocumentKind.Markdown) return;
+        }
         if (current?.File.Kind == DocumentKind.Markdown) { previewTimer.Stop(); await UpdatePreviewAsync(); }
         else await BuildAsync();
     }
@@ -359,9 +397,11 @@ public sealed partial class MainWindow
             current = null;
             var next = buffers.Values.LastOrDefault(value => value.File.Kind == selectedKind);
             if (next != null) { OpenBuffer(next); return; }
+            SelectSourcePreview(); DetachMarkdownPreview();
             InvalidatePreview(); previewTimer.Stop(); loading = true;
             try { editor.Document = new TextDocument(); editor.IsReadOnly = true; } finally { loading = false; }
-            preview.Content = Message(KindName(selectedKind), "Choose a document on the left, or create one with +.");
+            ShowPreview(Message(KindName(selectedKind), "Choose a document on the left, or create one with +."));
+            ReleasePdfView();
         }
         RefreshDocumentList(); UpdateTitle();
     }

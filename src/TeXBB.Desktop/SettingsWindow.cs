@@ -16,6 +16,7 @@ internal sealed class SettingsWindow : Window
     {
         Title = "Settings"; Width = 920; Height = 700; MinWidth = 760; MinHeight = 520;
         WindowStartupLocation = WindowStartupLocation.CenterOwner;
+        WindowPlacement.Configure(this);
         RequestedThemeVariant = settings.Dark ? ThemeVariant.Dark : ThemeVariant.Light;
         IBrush background = Brush.Parse(settings.Dark ? "#0A1612" : "#F4F9F6");
         IBrush surface = Brush.Parse(settings.Dark ? "#0F1F19" : "#FFFFFF");

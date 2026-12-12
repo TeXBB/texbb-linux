@@ -7,20 +7,25 @@ using Markdig.Syntax.Inlines;
 
 namespace TeXBB.Core.Preview;
 
+public readonly record struct MarkdownReadingPosition(int Line, int Offset);
+
 /// <summary>Produces an offline-capable preview document without desktop UI dependencies.</summary>
 public static class MarkdownRenderer
 {
     private static readonly MarkdownPipeline Pipeline = CreatePipeline();
 
+    public static MarkdownDocument ParseSource(string markdown) =>
+        Markdown.Parse(MarkdownComments.Mask(markdown), Pipeline);
+
     public static string Render(string markdown, string sourcePath, bool dark,
-        string? mathJaxScriptPath = null, string? macrosJson = null)
+        string? mathJaxScriptPath = null, string? macrosJson = null, MarkdownReadingPosition? position = null)
     {
         ArgumentNullException.ThrowIfNull(markdown);
         ArgumentException.ThrowIfNullOrWhiteSpace(sourcePath);
 
         var directory = Path.GetDirectoryName(Path.GetFullPath(sourcePath))!;
         var baseUri = new Uri(Path.TrimEndingDirectorySeparator(directory) + Path.DirectorySeparatorChar);
-        var document = Markdown.Parse(markdown, Pipeline);
+        var document = ParseSource(markdown);
         foreach (var link in document.Descendants<LinkInline>())
         {
             link.Url = SafeUrl(link.Url, link.IsImage, baseUri);
@@ -55,10 +60,61 @@ public static class MarkdownRenderer
             <style>{{Style}}</style>
             {{mathScripts}}
             </head>
-            <body><main id="texbb-preview">{{body}}</main></body>
+            <body><main id="texbb-preview">{{body}}</main>
+            {{(position is { } anchor ? BuildReadingScript(anchor, nonce) : "")}}
+            </body>
             </html>
             """;
     }
+
+    // Desktop previews are regenerated at a new URL on every edit. Keep a source block
+    // and its offset so that late image loads and MathJax typesetting can change the layout.
+    private static string BuildReadingScript(MarkdownReadingPosition anchor, string nonce) => $$"""
+        <script nonce="{{nonce}}">
+        (() => {
+          const line = {{anchor.Line}}, offset = {{anchor.Offset.ToString(System.Globalization.CultureInfo.InvariantCulture)}};
+          const blocks = document.querySelectorAll("main > [data-source-line]");
+          if (!blocks.length) return;
+          const file = location.pathname.split("/").pop();
+          const preceding = test => {
+            let lo = 0, hi = blocks.length;
+            while (lo < hi) {
+              const mid = (lo + hi) >>> 1;
+              if (test(blocks[mid])) lo = mid + 1;
+              else hi = mid;
+            }
+            return blocks[Math.max(0, lo - 1)];
+          };
+          let pending = false;
+          addEventListener("scroll", () => {
+            if (pending || typeof window.invokeCSharpAction !== "function") return;
+            pending = true;
+            requestAnimationFrame(() => {
+              pending = false;
+              const block = preceding(b => b.getBoundingClientRect().top <= 1);
+              const point = scrollY <= 0 ? "0|0" :
+                block.dataset.sourceLine + "|" + Math.round(-block.getBoundingClientRect().top);
+              window.invokeCSharpAction(file + "|" + point);
+            });
+          }, { passive: true });
+          if (line <= 0) return;
+          const target = preceding(b => Number(b.dataset.sourceLine) <= line);
+          let moved = false;
+          for (const event of ["wheel", "pointerdown", "touchstart", "keydown", "hashchange"])
+            addEventListener(event, () => moved = true, { once: true, passive: true });
+          function restore() {
+            if (!moved) scrollBy(0, target.getBoundingClientRect().top + offset);
+          }
+          restore();
+          addEventListener("load", () => {
+            restore();
+            const finish = () => document.fonts.ready.then(restore);
+            if (window.MathJax && MathJax.Hub) MathJax.Hub.Queue(finish);
+            else finish();
+          }, { once: true });
+        })();
+        </script>
+        """;
 
     private static MarkdownPipeline CreatePipeline()
     {

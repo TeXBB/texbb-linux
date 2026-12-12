@@ -12,9 +12,18 @@ outside it are read-only references.
   switches, including their individual Undo/Redo history; recovery drafts, history snapshots, and external-change detection
   protect edits.
 - Markdown preview with bundled offline MathJax 2.7.9, custom macros, tables,
-  local images, and light/dark themes.
+  local images, and light/dark themes. The preview keeps your reading position
+  when the document refreshes or you switch between open source tabs.
+- **Contents** jumps to headings in Markdown, LaTeX and Typst. Use
+  `Ctrl+Shift+F` to search workspace documents and unsaved tabs, `Ctrl+F` for
+  the current document, and `Ctrl+/` to toggle line comments in these three formats.
+  Workspace search returns up to 1,000 matching lines and skips disk files over 16 MiB.
 - Manual LaTeX/Typst PDF builds using installed compilers; PDF page preview using
-  Poppler, build logs, and cancellation.
+  Poppler, build logs, and cancellation. Open PDF files in separate preview
+  tabs, enter a page number, zoom or fit the page. Each workspace remembers
+  the page and zoom for each PDF.
+- Initial window placement accounts for monitor offsets, scaling and available
+  desktop space. The document list starts collapsed on narrow screens.
 - Blackboard drawing with Undo/Redo, a stroke eraser, pen colors/widths, board opening and PNG export. Existing stroke-only
   Windows drawing boards can be read; unsupported board features are protected
   from overwriting.
